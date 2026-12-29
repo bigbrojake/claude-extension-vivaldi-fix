@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Patch the Claude for Chrome extension so it renders correctly in Vivaldi.
 #
-# UNTESTED on macOS / Linux — please open an issue with your output if you run it.
+# Checked on macOS with Vivaldi 8.3.4191.64 and extension 1.0.125. Untested on Linux:
+# please open an issue with your output if you run it there.
 #
 # Copies the installed Claude extension from your Vivaldi profile to a separate
-# folder, adds a static side_panel.default_path to manifest.json, and prints
+# folder, adds a static side_panel.default_path to manifest.json, patches the
+# extension's code for Vivaldi's side panel (scripts/vivaldi-patch.pl), and prints
 # instructions for loading the patched copy as an unpacked extension.
 
 set -euo pipefail
 
 EXT_ID="fcoeoabgfenejglbffodgkkbkcdhcgfn"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEST="${1:-${HOME}/claude-extension-vivaldi-patched}"
 
 cyan()   { printf '\033[36m%s\033[0m\n' "$*"; }
@@ -27,6 +30,7 @@ require_cmd() {
 }
 
 require_cmd jq
+require_cmd perl
 
 # --- Detect Vivaldi user data dir --------------------------------------------
 case "$(uname -s)" in
@@ -45,8 +49,21 @@ esac
 
 # --- Find the extension (newest version across all profiles) -----------------
 step "Locating Vivaldi's installed Claude extension"
-mapfile -t candidates < <(find "$VIVALDI_DATA" -type d -path "*/Extensions/${EXT_ID}/*" \
-    -maxdepth 5 2>/dev/null | sort -V)
+# while-read instead of mapfile: macOS ships bash 3.2, which has no mapfile.
+# Only <profile>/Extensions/<id>/<version>/ dirs that hold a manifest.json count:
+# matching every subdir would pick up assets/, _metadata/ and the like.
+# Sorted by version (the dir name), not by full path, so the newest version wins
+# whichever profile it is in.
+candidates=()
+while IFS= read -r line; do
+    candidates+=("$line")
+done < <(
+    for dir in "$VIVALDI_DATA"/*/Extensions/"$EXT_ID"/*/; do
+        if [[ -f "${dir}manifest.json" ]]; then
+            printf '%s\t%s\n' "$(basename "$dir")" "${dir%/}"
+        fi
+    done | sort -t $'\t' -k1,1 -V | cut -f2-
+)
 
 if [[ ${#candidates[@]} -eq 0 ]]; then
     err "Claude extension ($EXT_ID) not found in any Vivaldi profile."
@@ -54,7 +71,7 @@ if [[ ${#candidates[@]} -eq 0 ]]; then
     exit 1
 fi
 
-LATEST="${candidates[-1]}"
+LATEST="${candidates[${#candidates[@]}-1]}"
 ok "Found: $LATEST"
 
 # --- Destination -------------------------------------------------------------
@@ -83,6 +100,12 @@ jq '
 ' "$MANIFEST" > "$tmp"
 mv "$tmp" "$MANIFEST"
 ok "Added side_panel.default_path, removed update_url"
+
+# --- Patch the extension's code ----------------------------------------------
+# Since extension 1.0.94 the static path alone shows "Can't reach the Claude
+# extension": Vivaldi hosts the panel in a tab, which breaks several checks.
+step "Patching extension code for Vivaldi's side panel"
+perl "$SCRIPT_DIR/vivaldi-patch.pl" "$DEST"
 
 # --- Native messaging check (best-effort) ------------------------------------
 step "Checking native-messaging host registration for Vivaldi"

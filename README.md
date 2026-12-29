@@ -3,7 +3,7 @@
 Make the official **Claude for Chrome** extension render in **Vivaldi**'s side panel instead of opening blank.
 
 > [!NOTE]
-> This is a community patch, not affiliated with Anthropic or Vivaldi. It modifies a local copy of the extension's `manifest.json` on your own machine — no Anthropic code is redistributed by this repository.
+> This is a community patch, not affiliated with Anthropic or Vivaldi. It modifies a local copy of the extension on your own machine — no Anthropic code is redistributed by this repository.
 
 ## The problem
 
@@ -31,7 +31,7 @@ Patch `manifest.json` on a local copy of the extension to add a static `side_pan
 }
 ```
 
-That's the entire functional change. The `"key"` field is preserved so the extension keeps its original ID (`fcoeoabgfenejglbffodgkkbkcdhcgfn`), which means the existing native-messaging registration (used to talk to the Claude Desktop app) continues to match without reconfiguration.
+Up to extension 1.0.93 that's the entire functional change. Newer versions need more: see [Extension 1.0.94+](#extension-1094-cant-reach-the-claude-extension). The `"key"` field is preserved so the extension keeps its original ID (`fcoeoabgfenejglbffodgkkbkcdhcgfn`), which means the existing native-messaging registration (used to talk to the Claude Desktop app) continues to match without reconfiguration.
 
 ## Install
 
@@ -52,14 +52,23 @@ The script will:
 
 ### macOS / Linux
 
-> [!WARNING]
-> The bash script is provided but **untested**. Please open an issue with your output if you run it.
+Needs `jq` and `perl` (`perl` ships with macOS; `brew install jq` if `jq` is missing). Checked on macOS with Vivaldi 8.3.4191.64 and extension 1.0.125. Untested on Linux: please open an issue with your output if you run it there.
 
 ```bash
 git clone https://github.com/bigbrojake/claude-extension-vivaldi-fix.git
 cd claude-extension-vivaldi-fix
 ./scripts/install.sh
 ```
+
+The script will:
+1. Locate the newest installed Claude extension across your Vivaldi profiles
+2. Copy it to `~/claude-extension-vivaldi-patched` (or the path you pass as the first argument)
+3. Patch `manifest.json` — add `side_panel.default_path`, remove `update_url`, strip the CRX signature dir
+4. Patch the extension's code for Vivaldi's side panel (`scripts/vivaldi-patch.pl`, see [below](#extension-1094-cant-reach-the-claude-extension))
+5. Check that the native-messaging host is registered for Vivaldi (warn if missing)
+6. Print the manual steps below
+
+Re-run it after every extension update: the patched copy doesn't update itself.
 
 ### Manual steps in Vivaldi (all platforms)
 
@@ -79,6 +88,22 @@ You'll see the normal Claude login / chat UI in Vivaldi's side panel. Two harmle
 
 - `Executing inline script violates ... Content Security Policy` on `sidepanel.html:8` — the extension's dark-mode-preference inline script. Skipping it means no auto-detect of system dark mode on first paint.
 - `Loading the script 'https://cdn.segment.com/...'` — analytics script blocked by the extension's own CSP.
+
+## Extension 1.0.94+: "Can't reach the Claude extension"
+
+Since 1.0.94 the side panel embeds claude.ai, and the static path alone is no longer enough: the panel renders but shows **"Can't reach the Claude extension"**, or **"Claude isn't available on this page"** on 1.0.107+ ([anthropics/claude-code#95975](https://github.com/anthropics/claude-code/issues/95975)). Vivaldi hosts side panels inside a tab and ignores `chrome.sidePanel.setOptions()`, which breaks several assumptions in the extension's code. On macOS and Linux, `install.sh` runs `scripts/vivaldi-patch.pl`, which fixes each one:
+
+1. **The panel's tab.** In Chrome the panel opens as `sidepanel.html?tabId=N`. Vivaldi opens plain `sidepanel.html`, and without a tabId the panel never connects to the service worker. `vivaldi-tabid.js` binds the panel to the active tab before the panel code starts. It never changes the panel URL, because Vivaldi 8.3 resets the panel on any URL change. It hands the tabId to the panel code through `globalThis.__vivaldiSearch` instead.
+2. **Sender checks.** The service worker trusts its side panel only when `sender.tab` is undefined. In Vivaldi the panel and the claude.ai frame inside it both have a `tab`, so requests fail with `sender is not an extension page`. The checks now accept the panel by its URL. Content scripts and web pages are still rejected.
+3. **The panel's tabId on the service-worker side.** 1.0.107+ also reads the panel's tabId from the sender URL. When the URL has none, the service worker now uses the tabId the panel sends.
+4. **The panel window check.** 1.0.107+ refuses to run when `chrome.tabs.getCurrent()` returns a tab, which it always does in Vivaldi ("Claude isn't available on this page"). The panel now accepts being hosted in a tab.
+5. **Tab groups.** In Vivaldi 8.3 `chrome.tabs.group()` returns a group id but groups nothing, so every browser tool fails with `anchor tab group not established`. `vivaldi-groups-shim.js` emulates `chrome.tabs.group/ungroup`, `chrome.tabGroups.get/query/update`, `groupId` on tabs, `chrome.tabs.query({groupId})` and the `groupId` change events, and keeps the groups in `chrome.storage.session`. The emulated groups don't appear in Vivaldi's UI.
+
+Known limits:
+- The panel stays bound to the tab that was active when it opened. To move Claude to another tab, close and reopen the panel. When the bound tab closes, the panel reloads and binds to the tab that is active then.
+- The patches match the extension's minified code by pattern. When an update changes that code, the script stops with `extension layout changed` instead of producing a half-patched copy. Please open an issue with the extension version.
+
+`install.ps1` (Windows) doesn't apply these patches yet. Pull requests [#2](https://github.com/bigbrojake/claude-extension-vivaldi-fix/pull/2), [#3](https://github.com/bigbrojake/claude-extension-vivaldi-fix/pull/3) and [#4](https://github.com/bigbrojake/claude-extension-vivaldi-fix/pull/4) add them for Windows. The tab-group shim is based on #4.
 
 ## Troubleshooting
 
@@ -103,7 +128,7 @@ Only one browser extension is paired at a time. Fully quit Chrome (close all win
 
 ## Relationship to Anthropic
 
-This project is not affiliated with Anthropic. No Anthropic code is distributed by this repository — only a script that applies a single-property change to a copy of the extension that the user has already installed from the Chrome Web Store. The original extension is not altered; the script produces a separate unpacked copy.
+This project is not affiliated with Anthropic. No Anthropic code is distributed by this repository — only scripts that patch a copy of the extension that the user has already installed from the Chrome Web Store. The original extension is not altered; the script produces a separate unpacked copy.
 
 If Anthropic ships a release that declares `side_panel.default_path` (or Vivaldi fixes `chrome.sidePanel.setOptions`), this repo becomes unnecessary — please open an issue so we can add a notice.
 
@@ -111,6 +136,7 @@ If Anthropic ships a release that declares `side_panel.default_path` (or Vivaldi
 
 - [stolot0mt0m/claude-chromium-native-messaging](https://github.com/stolot0mt0m/claude-chromium-native-messaging) — related project that handles the native-messaging side for non-Chrome Chromium browsers
 - Vivaldi community threads linked above for diagnosis context
+- [@federicomameli1](https://github.com/federicomameli1) (#2) and [@guyco6742](https://github.com/guyco6742) (#3, #4) for finding the 1.0.94+ and 1.0.107+ fixes and the tab-group shim
 
 ## License
 
